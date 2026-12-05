@@ -90,6 +90,11 @@ jobs:
             fi
           }
 
+          # Configure git identity before merging (git merge requires it even
+          # with --no-commit).
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
           # Remember the fork's updater settings before merging.
           fork_public_key="$(bun -e 'console.log((await import("./mygo.config.ts")).default({ command: "build" }).updates.publicKey)')"
           fork_github="$(bun -e 'console.log((await import("./mygo.config.ts")).default({ command: "build" }).updates.github)')"
@@ -97,6 +102,10 @@ jobs:
           # Merge upstream's release tag without committing yet so we can
           # preserve fork-specific files and run tests first.
           git merge --no-commit --no-ff "refs/tags/upstream-$UPSTREAM_TAG" || true
+          if [ ! -f .git/MERGE_HEAD ]; then
+            echo "::error::git merge did not start (MERGE_HEAD missing)"
+            exit 1
+          fi
 
           # Keep the fork's workflows: GITHUB_TOKEN cannot push changes to
           # .github/workflows/, and the fork maintains its own release/sync workflows.
@@ -146,8 +155,6 @@ jobs:
             exit 1
           fi
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "Sync upstream $UPSTREAM_TAG"
           git tag "$UPSTREAM_TAG"
           git push origin main "refs/tags/$UPSTREAM_TAG"
