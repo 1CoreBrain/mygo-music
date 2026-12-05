@@ -2,6 +2,16 @@
 
 All notable changes to MyGo Music are written down here. Versions follow [Semantic Versioning](https://semver.org).
 
+## [0.1.26.1] - 2026-12-06
+
+### Added
+
+- On Windows, Take Over the Media Keys in Settings > Playback has the keyboard's play, pause and next song keys control the app even while another player, as NetEase Cloud Music, keeps the system's media keys.
+
+### Changed
+
+- Moved Show Desktop Lyrics from its own Settings section into Settings > Experiments.
+
 ## [0.1.26] - 2026-11-25
 
 ### Added
@@ -258,6 +268,7 @@ All notable changes to MyGo Music are written down here. Versions follow [Semant
 
 The first release: a native music player that plays your local files and gets everything else from plugins.
 
+[0.1.26.1]: https://github.com/1CoreBrain/mygo-music/compare/v0.1.26...v0.1.26.1
 [0.1.26]: https://github.com/egoist/mygo-music/compare/v0.1.25...v0.1.26
 [0.1.25]: https://github.com/egoist/mygo-music/compare/v0.1.24...v0.1.25
 [0.1.24]: https://github.com/egoist/mygo-music/compare/v0.1.23...v0.1.24

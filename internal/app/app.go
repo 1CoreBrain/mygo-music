@@ -61,7 +61,10 @@ type app struct {
 	tray         *mygo.Tray // the icon in the menu bar or notification area, while it shows
 	art          *artCache
 	pl           *player.Player
-	pal          palette
+	// mediaKeys says the app holds the keyboard's media keys now
+	// (mediakeys.go).
+	mediaKeys bool
+	pal       palette
 
 	// libs are the sources, the built-in one first, and what the app has of
 	// each. The active one's is embedded: a.mine is what the active source
@@ -405,6 +408,7 @@ func Run() error {
 		// Shown or switched to a while after, it shows what's new.
 		a.win.OnFocus(a.freshenHome)
 		a.applyTray()
+		a.applyMediaKeys()
 		for _, link := range a.links {
 			a.openLink(link)
 		}

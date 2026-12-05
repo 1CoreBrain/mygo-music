@@ -74,6 +74,7 @@ func (a *app) changed() {
 		a.desktopLyric.setEnabled(a.settings.DesktopLyrics)
 		a.desktopLyric.setLocked(a.settings.DesktopLyricsLocked)
 	}
+	a.applyMediaKeys()
 	a.redraw()
 }
 
@@ -411,14 +412,6 @@ func (a *app) settingsSections(c *ui.Context, p palette) []settingsSection {
 		})
 	}
 
-	add("lyrics", T("Desktop Lyrics"), iconLyrics, func(row settingsRow, block settingsBlock) {
-		row(T("Show Desktop Lyrics"), T("A strip over the desktop, with the line being sung and the one after it; drag its corner to make it bigger"), func() {
-			if ui.Switch(c.Key("desktop-lyrics"), &s.DesktopLyrics).Label(T("Show Desktop Lyrics")).Changed() {
-				a.changed()
-			}
-		})
-	})
-
 	add("playback", T("Playback"), iconVolume, func(row settingsRow, block settingsBlock) {
 		row(T("Quality"), T("What's asked of plugins that have a choice, from the next song on"), func() {
 			labels := make([]string, len(qualityLevels))
@@ -434,6 +427,15 @@ func (a *app) settingsSections(c *ui.Context, p palette) []settingsSection {
 				a.changed()
 			}
 		})
+		// Only on Windows, whose system sends the media keys to the one
+		// player it considers current.
+		if runtime.GOOS == "windows" {
+			row(T("Take Over the Media Keys"), T("The keyboard's play, pause and next song keys control this app, even while another player holds them, as NetEase Cloud Music does; while on, other players don't get them"), func() {
+				if ui.Switch(c.Key("media-keys"), &s.MediaKeys).Label(T("Take Over the Media Keys")).Changed() {
+					a.changed()
+				}
+			})
+		}
 		if a.anyCan("comments") {
 			row(T("Top Comments in Quiet Parts"), T("In intros, breaks and outros, a song's top comments show in place of the lyrics"), func() {
 				if ui.Switch(c.Key("hot-comments"), &s.HotComments).Label(T("Top Comments in Quiet Parts")).Changed() {
@@ -489,6 +491,11 @@ func (a *app) settingsSections(c *ui.Context, p palette) []settingsSection {
 		})
 		row(T("Grow From the Cover"), T("Now Playing opens out of the cover in the player bar and shrinks back into it, rather than sliding up from the bottom"), func() {
 			if ui.Switch(c.Key("grow-from-cover"), &s.GrowFromCover).Label(T("Grow From the Cover")).Changed() {
+				a.changed()
+			}
+		})
+		row(T("Show Desktop Lyrics"), T("A strip over the desktop, with the line being sung and the one after it; drag its corner to make it bigger"), func() {
+			if ui.Switch(c.Key("desktop-lyrics"), &s.DesktopLyrics).Label(T("Show Desktop Lyrics")).Changed() {
 				a.changed()
 			}
 		})

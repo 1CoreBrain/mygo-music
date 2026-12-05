@@ -76,6 +76,11 @@ type settings struct {
 	// Normalize evens out the loudness of tracks, by what their source
 	// measured of each.
 	Normalize bool `json:"normalize"`
+	// MediaKeys takes the keyboard's media keys for this app on Windows,
+	// where the system sends them to the one player it considers current,
+	// so that they play, pause and skip here even while another one holds
+	// them: the listener turns it on.
+	MediaKeys bool `json:"mediaKeys"`
 	// HotComments shows a song's top comments in its quiet parts, in place of
 	// the lyrics (quietComment), for a source with comments: the listener
 	// turns it on.
