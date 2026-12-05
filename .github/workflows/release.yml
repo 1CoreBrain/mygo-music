@@ -1,10 +1,11 @@
 # Pushing a tag such as v0.2.0 builds the apps of Windows and Linux, signs
-# them and their updates, and uploads them to a draft release of the tag,
-# which is published by hand: installed apps update to it then. Running the
-# workflow by hand, from the Actions tab or with
+# them and their updates, uploads them to a draft release of the tag, and
+# publishes the release once all builds succeed so installed apps can update
+# to it. Running the workflow by hand, from the Actions tab or with
 # `gh workflow run release.yml`, does the same for the version in
 # mygo.config.ts of the branch it runs on, tagging that commit when the tag
-# isn't there yet, and building the tag when it is.
+# isn't there yet, and building the tag when it is. Also called by
+# sync-upstream.yml after merging a new upstream release.
 #
 # macOS is left out: its builds are signed and notarized with certificates
 # this fork doesn't have.
@@ -14,6 +15,12 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      tag:
+        description: Tag to release (defaults to the version in mygo.config.ts)
+        required: false
+        type: string
 
 permissions:
   contents: write # the tag, the draft release, and the uploads to it
@@ -25,6 +32,8 @@ jobs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || '' }}
       # mygo.config.ts is code, which Bun runs.
       - uses: oven-sh/setup-bun@v2
       # mygo build uploads to the release of mygo.config.ts's version, so
@@ -110,3 +119,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
         run: go tool mygo build -platform "${{ matrix.platform }}" -upload
+
+  publish:
+    needs: [draft-release, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.draft-release.outputs.tag }}
+        run: |
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest

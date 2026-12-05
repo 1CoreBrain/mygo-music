@@ -1,0 +1,164 @@
+# Checks egoist/mygo-music daily for a new release tag. When one appears that
+# isn't in this fork's history yet, merges it into main (keeping the fork's
+# updater config and workflows), verifies the build and tests, pushes main and
+# the new tag, and calls release.yml to build, sign, and publish the fork's
+# release so installed apps pick it up via Check for Updates.
+name: Sync Upstream
+
+on:
+  schedule:
+    - cron: "0 2 * * *" # daily at 02:00 UTC (10:00 UTC+8)
+  workflow_dispatch:
+
+permissions:
+  contents: write # push merged main, tag it, and publish the release
+  issues: write   # report merge conflicts or test failures
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    outputs:
+      released: ${{ steps.sync.outputs.released }}
+      tag: ${{ steps.sync.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Find Go's caches
+        id: go-env
+        run: |
+          echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+          echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ${{ steps.go-env.outputs.build }}
+            ${{ steps.go-env.outputs.mod }}
+          key: sync-go-${{ hashFiles('go.mod', 'go.sum') }}
+          restore-keys: sync-go-
+
+      - name: Check for a new upstream release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          upstream_tag="$(gh release view --repo egoist/mygo-music --json tagName --jq .tagName)"
+          if [[ ! "$upstream_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Latest upstream release ($upstream_tag) is not a version tag; skipping."
+            echo "needs_sync=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git remote add upstream https://github.com/egoist/mygo-music.git
+          git fetch --no-tags upstream "refs/tags/$upstream_tag:refs/tags/upstream-$upstream_tag"
+
+          if git merge-base --is-ancestor "refs/tags/upstream-$upstream_tag" HEAD; then
+            echo "Already synced with upstream $upstream_tag."
+            echo "needs_sync=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "New upstream release found: $upstream_tag"
+          echo "needs_sync=true" >> "$GITHUB_OUTPUT"
+          echo "tag=$upstream_tag" >> "$GITHUB_OUTPUT"
+
+      - name: Merge upstream, test, and push
+        id: sync
+        if: steps.check.outputs.needs_sync == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ steps.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          open_issue() {
+            local title="Upstream sync failed for $UPSTREAM_TAG"
+            local body="$1"
+            existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json title --jq ".[] | select(.title == \"$title\") | .title")"
+            if [ -z "$existing" ]; then
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+            fi
+          }
+
+          # Remember the fork's updater settings before merging.
+          fork_public_key="$(bun -e 'console.log((await import("./mygo.config.ts")).default({ command: "build" }).updates.publicKey)')"
+          fork_github="$(bun -e 'console.log((await import("./mygo.config.ts")).default({ command: "build" }).updates.github)')"
+
+          # Merge upstream's release tag without committing yet so we can
+          # preserve fork-specific files and run tests first.
+          git merge --no-commit --no-ff "refs/tags/upstream-$UPSTREAM_TAG" || true
+
+          # Keep the fork's workflows: GITHUB_TOKEN cannot push changes to
+          # .github/workflows/, and the fork maintains its own release/sync workflows.
+          git rm -rf --ignore-unmatch -- .github/workflows
+          git checkout HEAD -- .github/workflows
+
+          # Take upstream's mygo.config.ts (to pick up the new version and any
+          # new config fields) and restore this fork's updater publicKey & github.
+          git checkout "refs/tags/upstream-$UPSTREAM_TAG" -- mygo.config.ts
+          if ! FORK_PUBLIC_KEY="$fork_public_key" FORK_GITHUB="$fork_github" UPSTREAM_VERSION="${UPSTREAM_TAG#v}" bun -e '
+            import { readFileSync, writeFileSync } from "fs";
+            let src = readFileSync("mygo.config.ts", "utf8");
+            src = src.replace(/publicKey:\s*"[^"]*"/, `publicKey: "${process.env.FORK_PUBLIC_KEY}"`);
+            src = src.replace(/github:\s*"[^"]*"/, `github: "${process.env.FORK_GITHUB}"`);
+            writeFileSync("mygo.config.ts", src);
+            const cfg = (await import("./mygo.config.ts?t=" + Date.now())).default({ command: "build" });
+            if (cfg.version !== process.env.UPSTREAM_VERSION ||
+                cfg.updates?.publicKey !== process.env.FORK_PUBLIC_KEY ||
+                cfg.updates?.github !== process.env.FORK_GITHUB) {
+              console.error("Failed to verify mygo.config.ts after merge:", cfg);
+              process.exit(1);
+            }
+          '; then
+            git merge --abort || true
+            open_issue "$(printf 'Failed to update `mygo.config.ts` while merging `egoist/mygo-music` `%s`.\n\nWorkflow run: %s' \
+              "$UPSTREAM_TAG" "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")"
+            exit 1
+          fi
+          git add mygo.config.ts
+
+          # Check for any remaining merge conflicts.
+          conflicts="$(git diff --name-only --diff-filter=U)"
+          if [ -n "$conflicts" ]; then
+            git merge --abort || true
+            open_issue "$(printf 'Merging `egoist/mygo-music` `%s` hit conflicts in:\n\n```\n%s\n```\n\nResolve them locally, push `main` and tag `%s` to publish the update.\n\nWorkflow run: %s' \
+              "$UPSTREAM_TAG" "$conflicts" "$UPSTREAM_TAG" "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")"
+            echo "::error::Merge conflicts in: $conflicts"
+            exit 1
+          fi
+
+          # Verify the merged code builds and passes tests before pushing.
+          if ! (go build -o /dev/null . && go test ./internal/...); then
+            git merge --abort || true
+            open_issue "$(printf 'Merging `egoist/mygo-music` `%s` succeeded cleanly, but build/tests failed.\n\nWorkflow run: %s' \
+              "$UPSTREAM_TAG" "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")"
+            echo "::error::Build or tests failed after merging $UPSTREAM_TAG"
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Sync upstream $UPSTREAM_TAG"
+          git tag "$UPSTREAM_TAG"
+          git push origin main "refs/tags/$UPSTREAM_TAG"
+
+          echo "released=true" >> "$GITHUB_OUTPUT"
+          echo "tag=$UPSTREAM_TAG" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: sync
+    if: needs.sync.outputs.released == 'true'
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.sync.outputs.tag }}
+    secrets: inherit
