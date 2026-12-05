@@ -5,11 +5,9 @@ export default ({ command }: { command: string }) => ({
   name: "MyGo Music",
   identifier: "dev.egoist.music",
   slug: "mygo-music",
-  version: "0.1.22",
+  version: "0.1.26",
   out: "build",
   urlSchemes: [command === "dev" ? "mygo-music-dev" : "mygo-music"],
-  // The fork's own updates: its releases, signed with its key (mygo keygen),
-  // kept as MYGO_UPDATER_PRIVATE_KEY in the repository's secrets.
   updates: {
     publicKey: "qZgzLRaE73nUZ73fx6s+3V64KmhFnXCCiTjlWmhlC/I=",
     github: "1CoreBrain/mygo-music",
