@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"mygo-music/internal/lyrics"
@@ -50,6 +51,20 @@ type desktopLyric struct {
 	// settle counts the polls the window has stayed bigger than the strip,
 	// which it shrinks after, once a frame shows the smaller size painted.
 	settle int
+
+	// rev bumps whenever strip state (hover, lock, take, resize, size) changes.
+	rev *ui.Signal[int]
+}
+
+func (d *desktopLyric) init() {
+	if d.rev == nil {
+		d.rev = ui.NewSignal(0)
+	}
+}
+
+func (d *desktopLyric) bump() {
+	d.init()
+	bump(d.rev)
 }
 
 const (
@@ -70,7 +85,7 @@ const (
 )
 
 func newDesktopLyric(a *app) *desktopLyric {
-	d := &desktopLyric{a: a, locked: a.settings.DesktopLyricsLocked}
+	d := &desktopLyric{a: a, locked: a.settings.DesktopLyricsLocked, rev: ui.NewSignal(0)}
 	x, y := desktopLyricPlace()
 	d.win = mygo.NewWindow(mygo.WindowOptions{
 		Title: T("Desktop Lyrics"),
@@ -121,37 +136,40 @@ func desktopLyricPlace() (int, int) {
 // setEnabled shows the strip, or hides it, as the settings say.
 func (d *desktopLyric) setEnabled(on bool) {
 	if d.win == nil {
+		d.bump()
 		return // as in tests
 	}
 	if on == d.win.IsVisible() {
-		d.win.Invalidate()
+		d.bump()
 		return
 	}
 	if on {
 		d.win.ShowInactive()
 		d.hover, d.take = false, false
 		d.win.SetIgnoreMouseEvents(true)
-		d.win.Invalidate()
+		d.bump()
 		d.poll()
 		return
 	}
 	d.hover, d.take = false, false
+	d.bump()
 	d.win.Hide()
 }
 
 // setLocked lets the pointer through the strip to what is under it, or takes it
 // back, as the settings say: either way, only where the pointer rests on it.
 func (d *desktopLyric) setLocked(on bool) {
-	if d.win == nil {
-		return // as in tests
-	}
 	d.locked = on
 	d.hover, d.take, d.pressing, d.resizing = false, false, false, false
 	if !on {
 		d.justLocked = false
 	}
+	if d.win == nil {
+		d.bump()
+		return // as in tests
+	}
 	d.win.SetIgnoreMouseEvents(true)
-	d.win.Invalidate()
+	d.bump()
 	d.poll()
 }
 
@@ -242,80 +260,123 @@ func lyricWordLit(w lyrics.Word, pos time.Duration) float32 {
 	return clamp01(float32((pos - w.Start).Seconds() / max(0.05, (w.End-w.Start).Seconds())))
 }
 
-func (d *desktopLyric) view(c *ui.Context) {
+func (d *desktopLyric) view() {
+	c := ui.Current()
+	d.init()
 	a := d.a
 	pl := a.pl
-	lines, loaded := pl.Lyrics()
-	pos := pl.Position()
-	cur := lyrics.Index(lines, pos)
-	// Redraw as the next line begins, and, while the lyrics are on their way
-	// from the source, until they are here.
-	switch {
-	case pl.Playing() && cur+1 < len(lines):
-		c.After(lines[cur+1].At - pos + 20*time.Millisecond)
-	case pl.Playing() && !loaded:
-		c.After(300 * time.Millisecond)
+	c.Root().Style(style.Background(style.Transparent))
+
+	onlyLines := func() []lyrics.Line {
+		a.ps.lyricsRev.Get()
+		l, _ := pl.Lyrics()
+		return l
 	}
-	c.Root().Background(ui.Transparent)
-	sung, next := desktopLyricLines(lines, cur)
-	locked := d.locked
-	lang := lyrics.Lang(lines)
-	size := d.stageSize()
-	scale := d.scale()
+	cur := a.watchTimedIndex(onlyLines, nil)
+
 	// The strip takes its own size, which the window may be larger than while a
 	// drag shrinks it: mygo paints the frame it painted last while a window
 	// resizes, so a plate drawn past the window's edge would show its corners
 	// cut square.
-	stage := ui.Box(c).Key("stage").Absolute().Top(0).Left(0).
-		Size(float32(size.Width), float32(size.Height))
+	stage := ui.Box().Key("stage").Style(
+		style.Position(style.Absolute),
+		style.Top(0),
+		style.Left(0),
+		style.Width(func() style.Length { d.rev.Get(); return style.Length(d.stageSize().Width) }),
+		style.Height(func() style.Length { d.rev.Get(); return style.Length(d.stageSize().Height) }),
+	)
 	stage.Children(func() {
-		col := ui.Column(c).Fill().Justify(ui.Center).AlignItems(ui.Center).Gap(5 * scale)
-		if !locked {
-			col.DragWindow()
-			// The panel under the lyrics, while the pointer rests on the strip,
-			// as NetEase's is: a rounded, dark, see-through plate that fades in
-			// under the words and away as the pointer leaves. It is the
-			// column's own background, which it paints before its words.
-			shown := float32(0)
-			if d.hover {
-				shown = 1
-			}
-			fade := col.AnimateTo("panel", shown, ui.Animation{Duration: 140 * time.Millisecond})
-			if fade > 0.01 {
+		lockedFn := func() bool {
+			d.rev.Get()
+			return d.locked
+		}
+		ui.DynamicOn(lockedFn, func(locked bool) {
+			col := ui.Column().Style(
+				style.Width(style.Fill),
+				style.Height(style.Fill),
+				style.Justify(style.Center),
+				style.Align(style.Center),
+				style.Gap(func() float32 { d.rev.Get(); return 5 * d.scale() }),
+			)
+			if !locked {
+				col.DragWindow()
+				// The panel under the lyrics, while the pointer rests on the strip,
+				// as NetEase's is: a rounded, dark, see-through plate that fades in
+				// under the words and away as the pointer leaves. It is the
+				// column's own background, which it paints before its words.
+				fade := ui.AnimateTo(func() float32 {
+					d.rev.Get()
+					if d.hover {
+						return 1
+					}
+					return 0
+				}, ui.Animation{Duration: 140 * time.Millisecond, NonMotion: true})
+				ui.Effect(func() {
+					fade.Get()
+					d.rev.Get()
+					col.Repaint()
+				})
 				col.Draw(func(p *ui.Painter, r ui.Rect) {
-					radius := min(20*scale, min(r.W, r.H)/2)
-					p.Fill(r, ui.RGBA(10, 10, 12, 0.5*fade), radius)
-					p.Stroke(r, ui.RGBA(255, 255, 255, 0.1*fade), radius, 1)
+					f := fade.Peek()
+					if f <= 0.01 {
+						return
+					}
+					radius := min(20*d.scale(), min(r.W, r.H)/2)
+					p.Fill(r, style.RGBA(10, 10, 12, 0.5*f), radius)
+					p.Border(r, style.RGBA(255, 255, 255, 0.1*f), 1, radius)
 				})
 			}
-		}
-		col.Children(func() {
-			if sung.Text == "" && next == "" {
-				ui.Text(c, T("Desktop Lyrics")).FontSize(20*scale).FontWeight(700).TextColor(white.Alpha(0.5)).
-					TextShadow(0, 2, 8, ui.RGBA(0, 0, 0, 0.55))
-				return
-			}
-			// The lines take the strip's two rows in turn: the one coming up
-			// stays where it is and lights up there, and the row the last line
-			// left takes the line after it, so that none jumps.
-			bottom := lyricBottom(cur)
-			if bottom && next != "" {
-				desktopLyricNext(c, next, scale)
-			}
-			if sung.Text != "" {
-				desktopLyricSung(c, sung, pos, scale, lang, pl.Playing())
-			}
-			if sung.Translation != "" {
-				desktopLyricTranslation(c, sung.Translation, scale)
-			}
-			if !bottom && next != "" {
-				desktopLyricNext(c, next, scale)
+			col.Children(func() {
+				type lyricKey struct {
+					cur      int
+					lyricsRv int
+					scaleKey int
+				}
+				lk := ui.NewMemo(func() lyricKey {
+					d.rev.Get()
+					return lyricKey{
+						cur:      cur.Get(),
+						lyricsRv: a.ps.lyricsRev.Get(),
+						scaleKey: int(d.scale()*100 + 0.5),
+					}
+				})
+				ui.DynamicOn(lk.Get, func(k lyricKey) {
+					lines := ui.Untrack(onlyLines)
+					sung, next := desktopLyricLines(lines, k.cur)
+					scale := d.scale()
+					lang := lyrics.Lang(lines)
+					if sung.Text == "" && next == "" {
+						ui.Text(T("Desktop Lyrics")).Style(
+							style.FontSize(20*scale),
+							style.FontWeight(700),
+							style.TextColor(white.Alpha(0.5)),
+							ui.TextShadow(0, 2, 8, style.RGBA(0, 0, 0, 0.55)),
+						)
+						return
+					}
+					// The lines take the strip's two rows in turn: the one coming up
+					// stays where it is and lights up there, and the row the last line
+					// left takes the line after it, so that none jumps.
+					bottom := lyricBottom(k.cur)
+					if bottom && next != "" {
+						desktopLyricNext(next, scale)
+					}
+					if sung.Text != "" {
+						d.desktopLyricSung(sung, scale, lang)
+					}
+					if sung.Translation != "" {
+						desktopLyricTranslation(sung.Translation, scale)
+					}
+					if !bottom && next != "" {
+						desktopLyricNext(next, scale)
+					}
+				})
+			})
+			d.lockButton(locked)
+			if !locked {
+				d.resizeGrip()
 			}
 		})
-		d.lockButton(c, locked, scale)
-		if !locked && d.hover {
-			d.resizeGrip(c, scale)
-		}
 	})
 }
 
@@ -327,74 +388,152 @@ func lyricBottom(cur int) bool {
 
 // desktopLyricSung is the line being sung: it lights up word by word where the
 // lyrics carry the words' own times, as the app's lyrics do.
-func desktopLyricSung(c *ui.Context, l lyrics.Line, pos time.Duration, scale float32, lang string, playing bool) {
+func (d *desktopLyric) desktopLyricSung(l lyrics.Line, scale float32, lang string) {
+	c := ui.Current()
+	a := d.a
+	pl := a.pl
 	if len(l.Words) > 0 {
-		ui.RichText(c.Key("words")).Lang(lang).FontSize(30 * scale).FontWeight(800).SingleLine().
-			Children(func() {
-				for wi, wd := range l.Words {
-					ui.Text(c.Key(wi), wd.Text).
-						TextColor(white.Alpha(0.38+0.62*lyricWordLit(wd, pos))).
-						TextShadow(0, 2, 10, ui.RGBA(0, 0, 0, 0.6))
-				}
-			})
-		if playing {
-			// Words brighten smoothly enough at 25 frames a second, as the app's
-			// lyrics do.
-			c.After(40 * time.Millisecond)
+		wpos := ui.NewSignal(pl.Position()).OwnedWrite()
+		wtick := ui.NewSignal(0).OwnedWrite()
+		type wordWatch struct {
+			playing bool
+			seek    int
+			tick    int
 		}
+		ui.Watch(func() wordWatch {
+			return wordWatch{
+				playing: a.ps.playing.Get(),
+				seek:    a.ps.seekRev.Get(),
+				tick:    wtick.Get(),
+			}
+		}, func(ws, _ wordWatch) {
+			pos := pl.Position()
+			wpos.Set(pos)
+			if !ws.playing {
+				return
+			}
+			wait := wordNextWait(l.Words, pos)
+			if wait < 0 {
+				return
+			}
+			cancel := c.After(wait+5*time.Millisecond, func() {
+				wtick.Set(wtick.Peek() + 1)
+			})
+			ui.OnCleanup(cancel)
+		})
+		ui.RichText(func() {
+			for wi, wd := range l.Words {
+				w := wd
+				step := ui.NewMemo(func() int {
+					return int(lyricWordLit(w, wpos.Get())*20 + 0.5)
+				})
+				ui.Text(w.Text).Key(wi).Style(
+					style.TextColor(func() style.Color {
+						return white.Alpha(0.38 + 0.62*float32(step.Get())/20)
+					}),
+					ui.TextShadow(0, 2, 10, style.RGBA(0, 0, 0, 0.6)),
+				)
+			}
+		}).Key("words").Lang(lang).Style(
+			style.FontSize(30*scale),
+			style.FontWeight(800),
+			style.SingleLine(true),
+		)
 		return
 	}
-	ui.Text(c, l.Text).Lang(lang).FontSize(30*scale).FontWeight(800).TextColor(white).SingleLine().
-		TextShadow(0, 2, 10, ui.RGBA(0, 0, 0, 0.6))
+	ui.Text(l.Text).Lang(lang).Style(
+		style.FontSize(30*scale),
+		style.FontWeight(800),
+		style.TextColor(white),
+		style.SingleLine(true),
+		ui.TextShadow(0, 2, 10, style.RGBA(0, 0, 0, 0.6)),
+	)
 }
 
 // desktopLyricNext is the line after the one sung, dim, waiting in its row.
-func desktopLyricNext(c *ui.Context, next string, scale float32) {
-	ui.Text(c, next).FontSize(19*scale).TextColor(white.Alpha(0.5)).SingleLine().
-		TextShadow(0, 2, 8, ui.RGBA(0, 0, 0, 0.5))
+func desktopLyricNext(next string, scale float32) {
+	ui.Text(next).Style(
+		style.FontSize(19*scale),
+		style.TextColor(white.Alpha(0.5)),
+		style.SingleLine(true),
+		ui.TextShadow(0, 2, 8, style.RGBA(0, 0, 0, 0.5)),
+	)
 }
 
 // desktopLyricTranslation is the line sung's translation, under it.
-func desktopLyricTranslation(c *ui.Context, translation string, scale float32) {
-	ui.Text(c, translation).FontSize(18*scale).FontWeight(600).TextColor(white.Alpha(0.8)).SingleLine().
-		TextShadow(0, 2, 8, ui.RGBA(0, 0, 0, 0.55))
+func desktopLyricTranslation(translation string, scale float32) {
+	ui.Text(translation).Style(
+		style.FontSize(18*scale),
+		style.FontWeight(600),
+		style.TextColor(white.Alpha(0.8)),
+		style.SingleLine(true),
+		ui.TextShadow(0, 2, 8, style.RGBA(0, 0, 0, 0.55)),
+	)
 }
 
 // lockButton is the lock, at the strip's top in its middle: unlocked, it locks
 // the strip; locked, the pointer's rest on the strip brings it out to unlock it
 // again. Either way it shows only while the pointer rests on the strip.
-func (d *desktopLyric) lockButton(c *ui.Context, locked bool, scale float32) {
-	if !d.hover || (locked && d.justLocked) {
-		d.pressing = false
-		return
-	}
-	lx, ly, lw := lyricLockRect(0, 0, float32(d.stageSize().Width), scale)
-	icon, label := iconLock, T("Lock Desktop Lyrics")
-	if locked {
-		icon, label = iconUnlock, T("Unlock Desktop Lyrics")
-	}
-	b := ui.ButtonBase(c.Key("lock")).Absolute().Left(lx).Top(ly).Size(lw, lw).Radius(lw * 0.28).
-		FocusRing(false).Background(ui.RGBA(255, 255, 255, 0.14)).Label(label).Cursor(ui.CursorPointer)
-	if locked && d.take {
-		b.Background(ui.RGBA(255, 255, 255, 0.24))
-	}
-	b.Children(func() { ui.Icon(c, icon).Size(lw*0.52, lw*0.52).TextColor(white.Alpha(0.85)) })
-	// Wherever the pointer goes while the button is pressed, as a click
-	// that drifts off it is still its own.
-	if button, held := b.PressedButton(); held && button == 0 {
-		d.pressing = true
-	} else {
-		d.pressing = false
-	}
-	if b.Clicked() {
-		if locked {
-			d.a.settings.DesktopLyricsLocked = false
-		} else {
-			d.a.settings.DesktopLyricsLocked = true
-			d.justLocked = true
+func (d *desktopLyric) lockButton(locked bool) {
+	ui.Show(func() bool {
+		d.rev.Get()
+		show := d.hover && !(locked && d.justLocked)
+		if !show {
+			d.pressing = false
 		}
-		d.a.changed()
-	}
+		return show
+	}, func() {
+		icon, label := iconLock, T("Lock Desktop Lyrics")
+		if locked {
+			icon, label = iconUnlock, T("Unlock Desktop Lyrics")
+		}
+		b := ui.ButtonBase().Key("lock").Style(
+			style.Position(style.Absolute),
+			style.Left(func() style.Length {
+				d.rev.Get()
+				lx, _, _ := lyricLockRect(0, 0, float32(d.stageSize().Width), d.scale())
+				return style.Length(lx)
+			}),
+			style.Top(func() style.Length {
+				d.rev.Get()
+				_, ly, _ := lyricLockRect(0, 0, float32(d.stageSize().Width), d.scale())
+				return style.Length(ly)
+			}),
+			style.Width(func() style.Length { d.rev.Get(); return style.Length(lockSize(d.scale())) }),
+			style.Height(func() style.Length { d.rev.Get(); return style.Length(lockSize(d.scale())) }),
+			style.Dynamic(func() style.Attr {
+				d.rev.Get()
+				bg := style.RGBA(255, 255, 255, 0.14)
+				if locked && d.take {
+					bg = style.RGBA(255, 255, 255, 0.24)
+				}
+				return style.Of(
+					style.Radius(lockSize(d.scale())*0.28),
+					style.Background(bg),
+				)
+			}),
+			style.Cursor(style.CursorPointer),
+		).FocusRing(false).Label(label)
+		b.Children(func() {
+			ui.Icon(icon).Style(
+				style.Width(func() style.Length { d.rev.Get(); return style.Length(lockSize(d.scale()) * 0.52) }),
+				style.Height(func() style.Length { d.rev.Get(); return style.Length(lockSize(d.scale()) * 0.52) }),
+				style.TextColor(white.Alpha(0.85)),
+			)
+		})
+		// Wherever the pointer goes while the button is pressed, as a click
+		// that drifts off it is still its own.
+		b.OnPress(func(down bool) { d.pressing = down })
+		b.OnClick(func() {
+			if locked {
+				d.a.settings.DesktopLyricsLocked = false
+			} else {
+				d.a.settings.DesktopLyricsLocked = true
+				d.justLocked = true
+			}
+			d.a.changed()
+		})
+	})
 }
 
 // resizeGrip is the strip's corner, toward which the pointer drags it bigger or
@@ -402,49 +541,63 @@ func (d *desktopLyric) lockButton(c *ui.Context, locked bool, scale float32) {
 // press itself, so that every move takes the strip to its new size at once: the
 // corner is where the pointer stands, which the view's own frames do not follow,
 // as mygo rebuilds a view on moves only while the pointer is within the window.
-func (d *desktopLyric) resizeGrip(c *ui.Context, scale float32) {
-	g := min(max(22*scale, 16), 32)
-	b := ui.ButtonBase(c.Key("resize")).Absolute().Right(scale).Bottom(scale).Size(g, g).
-		FocusRing(false).Cursor(ui.CursorResizeNWSE).Label(T("Resize Desktop Lyrics"))
-	ink := white.Alpha(0.45)
-	if b.Hovered() || d.resizing {
-		ink = white.Alpha(0.9)
-	}
-	b.Draw(func(p *ui.Painter, r ui.Rect) {
-		// A small triangle in the corner, as a grip's, pointing in at the
-		// strip's middle.
-		k := 12 * scale
-		tri := &ui.Path{}
-		tri.MoveTo(r.X+r.W-k, r.Y+r.H-k)
-		tri.LineTo(r.X+r.W-2*scale, r.Y+r.H-k)
-		tri.LineTo(r.X+r.W-k, r.Y+r.H-2*scale)
-		tri.Close()
-		p.FillPath(tri, ink)
-	})
-	b.HandleInput(func(ev ui.InputEvent) bool {
-		switch {
-		case ev.Kind == ui.InputPointerDown:
-			if ev.Button != 0 {
-				return false
+func (d *desktopLyric) resizeGrip() {
+	ui.Show(func() bool {
+		d.rev.Get()
+		return d.hover
+	}, func() {
+		hovered := ui.NewSignal(false)
+		gripSize := func() float32 { return min(max(22*d.scale(), 16), 32) }
+		b := ui.ButtonBase().Key("resize").Style(
+			style.Position(style.Absolute),
+			style.Right(func() style.Length { d.rev.Get(); return style.Length(d.scale()) }),
+			style.Bottom(func() style.Length { d.rev.Get(); return style.Length(d.scale()) }),
+			style.Width(func() style.Length { d.rev.Get(); return style.Length(gripSize()) }),
+			style.Height(func() style.Length { d.rev.Get(); return style.Length(gripSize()) }),
+			style.Cursor(style.CursorResizeNWSE),
+		).FocusRing(false).Label(T("Resize Desktop Lyrics")).OnHover(func(in bool) { hovered.Set(in) })
+		ui.Effect(func() {
+			hovered.Get()
+			d.rev.Get()
+			b.Repaint()
+		})
+		b.Draw(func(p *ui.Painter, r ui.Rect) {
+			ink := white.Alpha(0.45)
+			if hovered.Peek() || d.resizing {
+				ink = white.Alpha(0.9)
 			}
-			d.beginResize()
-			return true
-		case ev.Kind == ui.InputPointerUp:
-			d.endResize()
-			return true
-		case d.dragsCorner(ev):
-			d.resizeStep()
-			return true
-		}
-		return false
+			// A small triangle in the corner, as a grip's, pointing in at the
+			// strip's middle.
+			scale := d.scale()
+			k := 12 * scale
+			tri := &ui.Path{}
+			tri.MoveTo(r.X+r.W-k, r.Y+r.H-k)
+			tri.LineTo(r.X+r.W-2*scale, r.Y+r.H-k)
+			tri.LineTo(r.X+r.W-k, r.Y+r.H-2*scale)
+			tri.Close()
+			p.FillPath(tri, ink)
+		})
+		b.OnPointer(func(ev ui.PointerEvent) {
+			switch {
+			case ev.Kind == ui.PointerPress:
+				if ev.Button != 0 {
+					return
+				}
+				d.beginResize()
+			case ev.Kind == ui.PointerRelease || ev.Kind == ui.PointerCancel:
+				d.endResize()
+			case d.dragsCorner(ev):
+				d.resizeStep()
+			}
+		})
 	})
 }
 
 // dragsCorner reports whether ev is a move of a press dragging the strip's
 // corner. The pointer's moves come to what it rests on too, with no button, and
 // those drag nothing: the corner follows a press alone.
-func (d *desktopLyric) dragsCorner(ev ui.InputEvent) bool {
-	return ev.Kind == ui.InputPointerMove && ev.Button == 0 && d.resizing
+func (d *desktopLyric) dragsCorner(ev ui.PointerEvent) bool {
+	return ev.Kind == ui.PointerMove && ev.Button == 0 && d.resizing
 }
 
 // beginResize starts a drag of the strip's corner, from the size and place it
@@ -453,6 +606,7 @@ func (d *desktopLyric) beginResize() {
 	d.resizing = true
 	d.resizeFrom = d.stageSize()
 	d.resizeAt = cursorPoint()
+	d.bump()
 }
 
 // resizeStep takes the strip to the size the pointer's place gives its corner,
@@ -472,12 +626,13 @@ func (d *desktopLyric) resizeStep() {
 func (d *desktopLyric) setSize(s mygo.Size) {
 	d.size = s
 	if d.win == nil {
+		d.bump()
 		return // as in tests
 	}
 	if w, h := d.win.Size(); s.Width > w || s.Height > h {
 		d.win.SetSize(s.Width, s.Height)
 	}
-	d.win.Invalidate()
+	d.bump()
 }
 
 // catchUp takes the window to the size the strip shows, once the pointer has let
@@ -497,14 +652,14 @@ func (d *desktopLyric) catchUp() {
 		// The content past the window would be lost: grow now.
 		d.settle = 0
 		d.win.SetSize(d.size.Width, d.size.Height)
-		d.win.Invalidate()
+		d.bump()
 	default:
 		if d.settle++; d.settle < lyricSettlePolls {
 			return
 		}
 		d.settle = 0
 		d.win.SetSize(d.size.Width, d.size.Height)
-		d.win.Invalidate()
+		d.bump()
 	}
 }
 
@@ -514,9 +669,7 @@ func (d *desktopLyric) endResize() {
 		return
 	}
 	d.resizing = false
-	if d.win != nil {
-		d.win.Invalidate()
-	}
+	d.bump()
 }
 
 // poll follows the pointer while the strip shows, as a still one gets none of
@@ -548,7 +701,7 @@ func (d *desktopLyric) poll() {
 	hover := inside && !(d.locked && d.justLocked)
 	if hover != d.hover {
 		d.hover = hover
-		d.win.Invalidate()
+		d.bump()
 	}
 	take := false
 	if hover {
@@ -566,6 +719,7 @@ func (d *desktopLyric) poll() {
 	if take != d.take && !d.pressing && !d.resizing {
 		d.take = take
 		d.win.SetIgnoreMouseEvents(!take)
+		d.bump()
 	}
 	// The window takes the size the strip shows, now that the pointer has let
 	// its corner go and a frame of that size is painted.

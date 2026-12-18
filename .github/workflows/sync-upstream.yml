@@ -84,9 +84,9 @@ jobs:
           open_issue() {
             local title="Upstream sync failed for $UPSTREAM_TAG"
             local body="$1"
-            existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json title --jq ".[] | select(.title == \"$title\") | .title")"
+            existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json title --jq ".[] | select(.title == \"$title\") | .title" 2>/dev/null || true)"
             if [ -z "$existing" ]; then
-              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body" 2>/dev/null || true
             fi
           }
 
@@ -111,6 +111,11 @@ jobs:
           # .github/workflows/, and the fork maintains its own release/sync workflows.
           git rm -rf --ignore-unmatch -- .github/workflows
           git checkout HEAD -- .github/workflows
+
+          # Take upstream's CHANGELOG.md so fork-only changelog entries don't
+          # block automated upstream syncs and mygo build finds the release notes.
+          git checkout "refs/tags/upstream-$UPSTREAM_TAG" -- CHANGELOG.md
+          git add CHANGELOG.md
 
           # Take upstream's mygo.config.ts (to pick up the new version and any
           # new config fields) and restore this fork's updater publicKey & github.
@@ -140,18 +145,18 @@ jobs:
           conflicts="$(git diff --name-only --diff-filter=U)"
           if [ -n "$conflicts" ]; then
             git merge --abort || true
+            echo "::error::Merge conflicts in: $conflicts"
             open_issue "$(printf 'Merging `egoist/mygo-music` `%s` hit conflicts in:\n\n```\n%s\n```\n\nResolve them locally, push `main` and tag `%s` to publish the update.\n\nWorkflow run: %s' \
               "$UPSTREAM_TAG" "$conflicts" "$UPSTREAM_TAG" "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")"
-            echo "::error::Merge conflicts in: $conflicts"
             exit 1
           fi
 
           # Verify the merged code builds and passes tests before pushing.
           if ! (go build -o /dev/null . && go test ./internal/...); then
             git merge --abort || true
+            echo "::error::Build or tests failed after merging $UPSTREAM_TAG"
             open_issue "$(printf 'Merging `egoist/mygo-music` `%s` succeeded cleanly, but build/tests failed.\n\nWorkflow run: %s' \
               "$UPSTREAM_TAG" "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")"
-            echo "::error::Build or tests failed after merging $UPSTREAM_TAG"
             exit 1
           fi
 

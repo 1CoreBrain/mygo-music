@@ -72,6 +72,7 @@ func TestDesktopLyricLock(t *testing.T) {
 
 	// The pointer away, the strip is bare: no lock, as no panel.
 	d.hover = false
+	d.bump()
 	tt.Frame()
 	if tt.HasText(T("Lock Desktop Lyrics")) {
 		t.Fatal("the lock showed while the pointer was away")
@@ -79,6 +80,7 @@ func TestDesktopLyricLock(t *testing.T) {
 
 	// Resting the pointer on it brings the lock out.
 	d.hover = true
+	d.bump()
 	tt.Frame()
 	if err := tt.Click(T("Lock Desktop Lyrics")); err != nil {
 		t.Fatal(err)
@@ -91,6 +93,7 @@ func TestDesktopLyricLock(t *testing.T) {
 	// The click locking it does not offer to unlock it again at once, while
 	// the pointer is still on it.
 	d.locked, d.hover = true, true
+	d.bump()
 	tt.Frame()
 	if tt.HasText(T("Unlock Desktop Lyrics")) {
 		t.Fatal("the unlock button showed at once, under the click that locked the strip")
@@ -98,6 +101,7 @@ func TestDesktopLyricLock(t *testing.T) {
 
 	// Locked, the strip shows the unlock button while the pointer rests on it.
 	d.justLocked = false
+	d.bump()
 	tt.Frame()
 	if err := tt.Click(T("Unlock Desktop Lyrics")); err != nil {
 		t.Fatal(err)
@@ -127,7 +131,7 @@ func TestDesktopLyricResizeDrag(t *testing.T) {
 	}
 	x, y := corner.X+corner.W/2, corner.Y+corner.H/2
 
-	tt.Press(x, y)
+	tt.Press(ui.Point{X: x, Y: y}, 0)
 	tt.Frame()
 	if !d.resizing {
 		t.Fatal("the press on the corner did not start a resize")
@@ -138,13 +142,13 @@ func TestDesktopLyricResizeDrag(t *testing.T) {
 
 	// The pointer leaves the grip at once, dragging the strip's corner.
 	at = mygo.Point{X: 160, Y: 140}
-	tt.Move(x+60, y+40)
+	tt.MoveTo(ui.Point{X: x + 60, Y: y + 40})
 	tt.Frame()
 	if !d.resizing {
 		t.Fatal("the resize ended as the pointer left the grip")
 	}
 
-	tt.Release(x+60, y+40)
+	tt.Release(ui.Point{X: x + 60, Y: y + 40})
 	tt.Frame()
 	if d.resizing {
 		t.Fatal("the resize went on after the pointer let go")
@@ -156,11 +160,11 @@ func TestDesktopLyricResizeDrag(t *testing.T) {
 // and once resized the strip to its largest on a hover alone.
 func TestDesktopLyricCornerDragsCorner(t *testing.T) {
 	d := &desktopLyric{}
-	hover := ui.InputEvent{Kind: ui.InputPointerMove, Button: -1}
+	hover := ui.PointerEvent{Kind: ui.PointerMove, Button: -1}
 	if d.dragsCorner(hover) {
 		t.Fatal("a move with no button dragged the corner")
 	}
-	pressed := ui.InputEvent{Kind: ui.InputPointerMove, Button: 0}
+	pressed := ui.PointerEvent{Kind: ui.PointerMove, Button: 0}
 	if d.dragsCorner(pressed) {
 		t.Fatal("a move outside a press dragged the corner")
 	}

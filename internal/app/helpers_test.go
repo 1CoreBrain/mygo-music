@@ -5,11 +5,11 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"mygo-music/internal/music"
@@ -366,25 +366,31 @@ func addFake(a *app, src music.Source) *library {
 	lib.started, lib.accountAsked = true, true
 	a.libs = append(a.libs, lib)
 	a.allLibs = append(a.allLibs, lib)
+	bump(a.libsRev)
 	return lib
 }
 
 // newTestApp is an app with one source, a fakeSource called "fake": see fake.
 func newTestApp() *app {
-	a := &app{signInOver: new(atomic.Pointer[mygo.Window]), settings: defaultSettings(), settingText: map[string]*string{}, lyricAt: -1, queueAt: -1}
+	a := newApp()
+	a.settings = defaultSettings()
 	a.library = addFake(a, newFakeSource("fake"))
-	a.route = route{page: pageHome, src: "fake"}
+	a.libSig.Set(a.library)
+	a.route.Set(route{page: pageHome, src: "fake"})
 	a.art = newArtCache(func(func()) {})
 	a.pl = player.New(func(func()) {})
+	a.pl.OnState = a.syncPlayer
 	a.pl.Source = a.sourceByID
 	a.pl.SetVolume(0.5)
+	a.volume.Set(0.5)
+	a.syncPlayer()
 	return a
 }
 
 // pluginsView builds the main window on the Plugins page, as tall as h.
 func pluginsView(a *app, h int) *ui.Tester {
-	a.route = route{page: pagePlugins, src: a.library.id}
-	return ui.NewTester(a.view, 1200, h)
+	a.route.Set(route{page: pagePlugins, src: a.library.id})
+	return ui.NewTester(a.view, 1200, float32(h))
 }
 
 // fake is the source of an app newTestApp made.
@@ -436,6 +442,12 @@ func without(a *app, names ...string) {
 		delete(f.caps, name)
 	}
 	a.libs[0].caps = probeCaps(f)
+	bump(a.libs[0].accountRev)
+	bump(a.libs[0].homeRev)
+	bump(a.libs[0].likedRev)
+	bump(a.libs[0].plRev)
+	bump(a.libs[0].pageRev)
+	bump(a.libsRev)
 }
 
 // song is a track of a source's, as its answers have them.
@@ -468,7 +480,7 @@ func settled(tt *ui.Tester) {
 }
 
 // coverImage is a cover of its own, top to bottom from one color to another.
-func coverImage(from, to ui.Color) *image.RGBA {
+func coverImage(from, to style.Color) *image.RGBA {
 	const size = 96
 	img := image.NewRGBA(image.Rect(0, 0, size, size))
 	for y := range size {
@@ -486,9 +498,9 @@ func coverImage(from, to ui.Color) *image.RGBA {
 func giveCover(a *app, url string, img *image.RGBA) {
 	art := &artwork{bmp: ui.NewBitmap(img), tint: dominantColor(img)}
 	for _, px := range []int{80, 96, 120, 160, 240, 400, 600} {
-		a.art.art[sized(url, px)] = art
+		a.art.add(sized(url, px), art)
 	}
 	bd := *art
 	bd.backdrop = ui.NewBitmap(blurImage(img))
-	a.art.art[sized(url, 600)+"#backdrop"] = &bd
+	a.art.add(sized(url, 600)+"#backdrop", &bd)
 }

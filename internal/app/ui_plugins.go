@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"mygo-music/internal/local"
@@ -33,20 +34,31 @@ const communityFresh = time.Hour
 // communityState is what the Plugins page has of the plugins on GitHub: those a
 // search found, or all of them, a page at a time.
 type communityState struct {
-	query    string    // what's written in the search field
-	searched string    // what the list is of: "" for all
-	at       time.Time // when its first page came, zero until it has
+	query    *ui.Signal[string] // what's written in the search field
+	searched string             // what the list is of: "" for all
+	at       time.Time          // when its first page came, zero until it has
 	list     []plugin.Listing
 	pages    int // how many pages of it came
 	paged    paged
-	gen      int       // counts the lists asked for, for an answer about one before to be dropped
-	box      ui.Handle // the search field's input
+	gen      int        // counts the lists asked for, for an answer about one before to be dropped
+	box      ui.Element // the search field's input
+	rev      *ui.Signal[int]
+}
+
+func (d *communityState) init() {
+	if d.query == nil {
+		d.query = ui.NewSignal("")
+	}
+	if d.rev == nil {
+		d.rev = ui.NewSignal(0)
+	}
 }
 
 // loadCommunity shows the list of the Community tab, asking GitHub for it anew
 // unless it did a while ago.
 func (a *app) loadCommunity() {
 	d := &a.community
+	d.init()
 	if d.paged.loading || !d.at.IsZero() && time.Since(d.at) < communityFresh {
 		return
 	}
@@ -57,18 +69,22 @@ func (a *app) loadCommunity() {
 // first page.
 func (a *app) searchCommunity(query string) {
 	d := &a.community
+	d.init()
 	d.searched, d.list, d.pages, d.paged, d.at = strings.TrimSpace(query), nil, 0, paged{}, time.Time{}
 	d.gen++
+	bump(d.rev)
 	a.moreCommunity()
 }
 
 // moreCommunity asks GitHub for the next page of the list.
 func (a *app) moreCommunity() {
 	d := &a.community
+	d.init()
 	if d.paged.loading {
 		return
 	}
 	d.paged.loading, d.paged.err = true, ""
+	bump(d.rev)
 	query, gen := d.searched, d.gen
 	page := d.pages + 1
 	fetch := fetchCommunity // here, for a test may change it as one before it waits
@@ -82,6 +98,7 @@ func (a *app) moreCommunity() {
 			if err != nil {
 				log.Printf("listing plugins: %v", err)
 				d.paged.err = T("Couldn't load the plugins")
+				bump(d.rev)
 				return
 			}
 			if page == 1 {
@@ -96,6 +113,7 @@ func (a *app) moreCommunity() {
 			}
 			d.pages = page
 			d.paged.loaded, d.paged.more = true, got.More && len(got.Listings) > 0
+			bump(d.rev)
 		})
 	}()
 }
@@ -115,151 +133,257 @@ func (a *app) installedRepos() map[string]bool {
 }
 
 // pluginsPage is the plugins installed, or those on GitHub, by its tab.
-func (a *app) pluginsPage(c *ui.Context) {
+func (a *app) pluginsPage() {
 	p := a.pal
-	top, bottom := a.insets(c)
+	top, bottom := a.insets()
+	isCommunity := ui.NewMemo(func() bool {
+		return a.route.Get().id == communityTab
+	})
+
 	// Keyed by the page, not its tab, for the tabs' capsule to slide over.
-	ui.Scroll(c.Key("plugins")).TrackScroll(&a.pageScroll).Grow(1).Padding(top+pageGap, pagePad, bottom+48, pagePad).ScrollbarInsets(top, 0, bottom, 0).Children(func() {
-		a.startMark(c)
-		defer a.endMark(c)
-		ui.Row(c).AlignItems(ui.Center).Gap(12).Margin(0, 0, 18, 0).Children(func() {
-			ui.Text(c, T("Plugins")).FontSize(30).FontWeight(700).LetterSpacing(-0.6).Grow(1).Shrink(1).MinWidth(0).SingleLine()
-			tab := 0
-			if a.route.id == communityTab {
-				tab = 1
+	ui.ScrollView().Key("plugins").TrackScroll(a.pageScroll).Style(
+		style.Grow(1),
+		style.Padding(top+pageGap, pagePad, bottom+48, pagePad),
+	).ScrollbarInsets(style.Pad(top, 0, bottom, 0)).Children(func() {
+		ui.Row().Style(style.Align(style.Center), style.Gap(12), style.Margin(0, 0, 18, 0)).Children(func() {
+			ui.Text(T("Plugins")).Style(style.FontSize(30), style.FontWeight(700), style.LetterSpacing(-0.6), style.Grow(1), style.Shrink(1), style.MinWidth(0), style.SingleLine(true))
+			initTab := 0
+			if isCommunity.Peek() {
+				initTab = 1
 			}
-			if segmented(c.Key("tab"), &tab, T("Installed"), T("Community")) {
-				a.choosePluginsTab(tab == 1)
-			}
-			ui.Box(c).Margin(0, -8, 0, 0).Children(func() { a.installMenu(c, p) })
+			tabSig := ui.NewSignal(initTab)
+			ui.Watch(isCommunity.Get, func(comm, _ bool) {
+				if comm {
+					tabSig.Set(1)
+				} else {
+					tabSig.Set(0)
+				}
+			})
+			segmented(tabSig, func(i int) {
+				a.choosePluginsTab(i == 1)
+			}, T("Installed"), T("Community"))
+			ui.Box().Style(style.Margin(0, -8, 0, 0)).Children(func() { a.installMenu(p) })
 		})
-		if a.route.id == communityTab {
-			a.communityPlugins(c, p)
-		} else {
-			a.installedPlugins(c, p)
-		}
+		ui.DynamicOn(isCommunity.Get, func(comm bool) {
+			if comm {
+				a.communityPlugins(p)
+			} else {
+				a.installedPlugins(p)
+			}
+		})
 	})
 }
 
 // choosePluginsTab shows the Plugins page's Community tab, or else Installed, in
 // place of the one showing: back goes to the page before, not the other tab.
 func (a *app) choosePluginsTab(community bool) {
-	r := a.route
+	r := a.route.Peek()
 	r.id = ""
 	if community {
 		r.id = communityTab
 	}
-	a.route = r
+	a.route.Set(r)
 	a.installer.marked = ""
+	bump(a.installer.rev)
 	a.load(r)
 }
 
 // communityPlugins is the plugins on GitHub, or those a search found, as cards
 // with a button to install each, more loading as the page nears its end.
-func (a *app) communityPlugins(c *ui.Context, p palette) {
+func (a *app) communityPlugins(p palette) {
 	d := &a.community
-	ui.Row(c).Gap(16).AlignItems(ui.Center).Margin(0, 0, 18, 0).Children(func() {
-		ui.Text(c, T("Plugins made by others bring music from more places. Install only those you trust.")).
-			FontSize(13).TextColor(p.muted).LineHeight(1.45).Grow(1).Shrink(1).MinWidth(0)
-		a.communitySearch(c, p)
+	d.init()
+	ui.Row().Style(style.Gap(16), style.Align(style.Center), style.Margin(0, 0, 18, 0)).Children(func() {
+		ui.Text(T("Plugins made by others bring music from more places. Install only those you trust.")).
+			Style(style.FontSize(13), style.TextColor(p.muted), style.LineHeight(1.45), style.Grow(1), style.Shrink(1), style.MinWidth(0))
+		a.communitySearch(p)
 	})
-	cols := a.columns(c, 260)
-	switch {
-	case !d.paged.loaded && d.paged.loading:
-		s := a.pageShimmer(c)
-		ui.Grid(c).Columns(cols).GapX(16).GapY(16).Children(func() {
-			for i := range 6 {
-				s.bone(c.Key(i), 14).Height(150)
-			}
-		})
-	case !d.paged.loaded && d.paged.err != "":
-		ui.Column(c).Padding(40, 0).Gap(12).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, d.paged.err).FontSize(13).TextColor(p.muted)
-			if ui.Button(c.Key("retry"), T("Retry")).Clicked() {
-				a.moreCommunity()
-			}
-		})
-	case !d.paged.loaded:
-	case len(d.list) == 0 && d.searched != "":
-		a.empty(c, Tf("No plugins found for “%s”", d.searched))
-	case len(d.list) == 0:
-		a.empty(c, T("No plugins yet"))
-	default:
-		installed := a.installedRepos()
-		ui.Grid(c.Key(d.gen)).Columns(cols).GapX(16).GapY(16).Children(func() {
-			for i := range d.list {
-				l := &d.list[i]
-				a.listingCard(c.Key(l.Repo), l, installed[strings.ToLower(l.Repo)])
-			}
-		})
-		a.pageFoot(c, &d.paged, a.moreCommunity)
+
+	colsFn := func() style.TrackList { return style.Repeat(a.columns(260), style.Fr(1)) }
+
+	type viewState struct {
+		mode     int
+		gen      int
+		searched string
 	}
+	stateMemo := ui.NewMemo(func() viewState {
+		d.rev.Get()
+		switch {
+		case !d.paged.loaded && d.paged.loading:
+			return viewState{mode: 0, gen: d.gen}
+		case !d.paged.loaded && d.paged.err != "":
+			return viewState{mode: 1, gen: d.gen}
+		case !d.paged.loaded:
+			return viewState{mode: 2, gen: d.gen}
+		case len(d.list) == 0 && d.searched != "":
+			return viewState{mode: 3, gen: d.gen, searched: d.searched}
+		case len(d.list) == 0:
+			return viewState{mode: 4, gen: d.gen}
+		default:
+			return viewState{mode: 5, gen: d.gen}
+		}
+	})
+
+	ui.DynamicOn(stateMemo.Get, func(st viewState) {
+		switch st.mode {
+		case 0:
+			s := a.pageShimmer()
+			ui.Box().Style(style.Columns(colsFn), style.GapX(16), style.GapY(16)).Children(func() {
+				for i := range 6 {
+					s.bone(14).Key(i).Style(style.Height(150))
+				}
+			})
+		case 1:
+			ui.Column().Style(style.Padding(40, 0), style.Gap(12), style.Align(style.Center)).Children(func() {
+				ui.Text(func() string { d.rev.Get(); return d.paged.err }).Style(style.FontSize(13), style.TextColor(p.muted))
+				ui.Button(T("Retry")).Key("retry").OnClick(func() {
+					a.moreCommunity()
+				})
+			})
+		case 2:
+		case 3:
+			a.empty(Tf("No plugins found for “%s”", st.searched))
+		case 4:
+			a.empty(T("No plugins yet"))
+		case 5:
+			installedMemo := ui.NewMemoFunc(func() map[string]bool {
+				a.libsRev.Get()
+				return a.installedRepos()
+			}, func(x, y map[string]bool) bool {
+				if len(x) != len(y) {
+					return false
+				}
+				for k, v := range x {
+					if y[k] != v {
+						return false
+					}
+				}
+				return true
+			})
+			reposMemo := ui.NewMemoFunc(func() []string {
+				d.rev.Get()
+				out := make([]string, len(d.list))
+				for i := range d.list {
+					out[i] = d.list[i].Repo
+				}
+				return out
+			}, slices.Equal)
+			ui.Box().Key(st.gen).Style(style.Columns(colsFn), style.GapX(16), style.GapY(16)).Children(func() {
+				ui.For(reposMemo, func(repo string) string { return repo }, func(repo string) {
+					idx := slices.IndexFunc(d.list, func(m plugin.Listing) bool { return m.Repo == repo })
+					if idx < 0 {
+						return
+					}
+					l := d.list[idx]
+					a.listingCard(&l, func() bool { return installedMemo.Get()[strings.ToLower(l.Repo)] })
+				})
+			})
+			a.pageFoot(func() paged {
+				d.rev.Get()
+				return d.paged
+			}, a.moreCommunity)
+		}
+	})
 }
 
 // communitySearch is the field that searches the plugins on GitHub, as Enter
 // is pressed, its few searches a minute not going on each letter. Emptied, by
 // its button or by hand, the list is of them all again.
-func (a *app) communitySearch(c *ui.Context, p palette) {
+func (a *app) communitySearch(p palette) {
 	d := &a.community
-	// The input fills the field, under its icon, so a click anywhere on the field
-	// focuses it.
-	field := ui.Row(c).Width(240).Height(30).Radius(8).AlignItems(ui.Stretch).Shrink(0)
-	if c.Focused(d.box) {
-		field.Background(p.bg).Shadow(0, 0, 0, 3, p.accent.Alpha(0.25)).Border(1, p.accent.Alpha(0.6))
-	} else {
-		field.Background(p.hover).Border(1, p.hairline)
-	}
-	clearable := d.query != ""
-	end := float32(10)
-	if clearable {
-		end = 28
-	}
-	submitted := false
-	field.Children(func() {
-		in := ui.TextInputBase(c.Key("search-plugins"), &d.query).Bind(&d.box)
-		submitted = in.Submitted()
-		in.Grow(1).MinWidth(0).PaddingStart(29).PaddingEnd(end).Placeholder(T("Search Plugins")).FontSize(13).Label(T("Search Plugins"))
-		ui.Icon(c, iconSearch).Size(13, 13).TextColor(p.muted).Absolute().Left(9).Top(8.5).IgnoreInput(true)
-		if !clearable {
-			return
-		}
-		x := ui.ButtonBase(c.Key("clear")).Size(22, 22).Center().Absolute().Right(4).Top(4).
-			KeepFocus().FocusRing(false).Label(T("Clear Search"))
-		fill := p.faint
-		if x.Hovered() {
-			fill = p.muted
-		}
-		x.Children(func() {
-			ui.Box(c).Size(14, 14).Radius(7).Center().Background(fill).Children(func() {
-				ui.Icon(c, iconX).Size(8, 8).TextColor(p.bg)
-			})
-		})
-		if x.Clicked() {
-			d.query = ""
+	d.init()
+	focused := ui.NewSignal(false)
+	clearable := ui.NewMemo(func() bool { return d.query.Get() != "" })
+
+	// Emptied, by its button or by hand, the list is of them all again.
+	ui.Watch(d.query.Get, func(raw, _ string) {
+		if strings.TrimSpace(raw) == "" && d.searched != "" {
+			a.searchCommunity("")
 		}
 	})
-	q := strings.TrimSpace(d.query)
-	switch {
-	case submitted && q != d.searched:
-		a.searchCommunity(q)
-	case q == "" && d.searched != "":
-		a.searchCommunity("")
-	}
+
+	// The input fills the field, under its icon, so a click anywhere on the field
+	// focuses it.
+	field := ui.Row().Style(
+		style.Width(240), style.Height(30), style.Radius(8), style.Align(style.Stretch), style.NoShrink(true),
+		style.BorderWidth(1),
+		style.Dynamic(func() style.Attr {
+			if focused.Get() {
+				return style.Of(
+					style.Background(p.bg),
+					style.Shadow(style.BoxShadow{Spread: 3, Color: p.accent.Alpha(0.25)}),
+					style.BorderColor(p.accent.Alpha(0.6)),
+				)
+			}
+			return style.Of(style.Background(p.hover), style.BorderColor(p.hairline))
+		}),
+	)
+	field.Children(func() {
+		in := ui.TextInputBase(d.query).Placeholder(T("Search Plugins")).OnSubmit(func() {
+			if q := strings.TrimSpace(d.query.Peek()); q != d.searched {
+				a.searchCommunity(q)
+			}
+		})
+		in.Key("search-plugins").Ref(&d.box).
+			Label(T("Search Plugins")).
+			Style(
+				style.Grow(1), style.MinWidth(0), style.PaddingStart(29), style.FontSize(13),
+				style.PaddingEnd(func() float32 {
+					if clearable.Get() {
+						return 28
+					}
+					return 10
+				}),
+			).
+			OnFocus(func(f bool) { focused.Set(f) })
+		_ = in
+		ui.Icon(iconSearch).Style(style.Width(13), style.Height(13), style.TextColor(p.muted), style.Position(style.Absolute), style.Left(9), style.Top(8.5)).IgnoreInput(true)
+		ui.Show(clearable.Get, func() {
+			x := ui.ButtonBase().Key("clear").Style(
+				style.Width(22), style.Height(22),
+				style.Align(style.Center), style.Justify(style.Center),
+				style.Position(style.Absolute), style.Right(4), style.Top(4),
+			).KeepFocus().FocusRing(false).Label(T("Clear Search"))
+			hovered := ui.NewSignal(false)
+			x.OnHover(func(in bool) { hovered.Set(in) })
+			x.Children(func() {
+				ui.Box().Style(
+					style.Width(14), style.Height(14), style.Radius(7),
+					style.Align(style.Center), style.Justify(style.Center),
+					style.Background(func() style.Color {
+						if hovered.Get() {
+							return p.muted
+						}
+						return p.faint
+					}),
+				).Children(func() {
+					ui.Icon(iconX).Style(style.Width(8), style.Height(8), style.TextColor(p.bg))
+				})
+			})
+			x.OnClick(func() {
+				d.query.Set("")
+			})
+		})
+	})
 }
 
 // installedPlugins are the plugins installed, a card each, in the order the
 // source switcher has them: the built-in source's first.
-func (a *app) installedPlugins(c *ui.Context, p palette) {
-	ui.Column(c.Key("installed")).Gap(12).Children(func() {
-		for _, lib := range a.allLibs {
+func (a *app) installedPlugins(p palette) {
+	libs := ui.NewMemoFunc(func() []*library {
+		a.libsRev.Get()
+		return slices.Clone(a.allLibs)
+	}, slices.Equal)
+	ui.Column().Key("installed").Style(style.Gap(12)).Children(func() {
+		ui.For(libs, func(lib *library) *library { return lib }, func(lib *library) {
 			if lib.id == local.ID {
 				if a.local != nil {
-					a.localCard(c.Key(lib.id), lib, p)
+					a.localCard(lib, p)
 				}
-				continue
+				return
 			}
-			a.pluginCard(c.Key(lib.id), lib, p)
-		}
+			a.pluginCard(lib, p)
+		})
 	})
 }
 
@@ -269,177 +393,271 @@ const pluginTileSize = 40
 // pluginCard is a plugin: what it is, where it came from and who's signed in, and
 // its controls, in its head; and under it, while it's on, what it can reach and
 // what it asks of the listener.
-func (a *app) pluginCard(c *ui.Context, lib *library, p palette) {
+func (a *app) pluginCard(lib *library, p palette) {
 	info := lib.src.Info()
-	enabled := a.pluginEnabled(lib)
+	enabled := ui.NewMemo(func() bool {
+		a.libsRev.Get()
+		return a.pluginEnabled(lib)
+	})
 	g, guards := lib.src.(guarded)
 	asks := guards && (len(g.Permissions().Network) > 0 || len(g.Permissions().Process) > 0)
-	var body func()
-	if enabled && (asks || len(info.Settings) > 0) {
-		body = func() {
-			if asks {
-				a.pluginPermissions(c.Key("permissions"), lib, g, p)
-			}
-			if len(info.Settings) > 0 {
-				ui.Grid(c.Key("settings")).Columns(a.settingColumns(c)).GapX(24).GapY(14).Children(func() {
-					for _, st := range info.Settings {
-						a.sourceSetting(c.Key(st.Key), lib, st, p)
-					}
-				})
-			}
+
+	// A source not yet used hasn't said who's signed in: asked now, its
+	// card offers no sign-in to someone who already is.
+	ui.Watch(func() bool {
+		lib.accountRev.Get()
+		return enabled.Get() && lib.account == nil && lib.accountUnknown()
+	}, func(want, _ bool) {
+		if want {
+			a.loadAccount(lib)
 		}
-	}
-	a.pluginFrame(c, p, lib, enabled, func() {
-		a.pluginTile(c, lib)
+	})
+
+	showBody := ui.NewMemo(func() bool {
+		return enabled.Get() && (asks || len(info.Settings) > 0)
+	})
+
+	a.pluginFrame(p, lib, enabled.Get, func() {
+		a.pluginTile(lib)
 	}, func() {
-		ui.Row(c).Gap(6).AlignItems(ui.Baseline).MinWidth(0).Children(func() {
-			ui.Text(c, lib.name()).FontSize(14.5).FontWeight(600).SingleLine().Shrink(1).MinWidth(0)
+		ui.Row().Style(style.Gap(6), style.Align(style.Baseline), style.MinWidth(0)).Children(func() {
+			ui.Text(lib.name()).Style(style.FontSize(14.5), style.FontWeight(600), style.SingleLine(true), style.Shrink(1), style.MinWidth(0))
 			if info.Version != "" {
-				ui.Text(c, info.Version).FontSize(12).TextColor(p.faint).SingleLine().Shrink(0)
+				ui.Text(info.Version).Style(style.FontSize(12), style.TextColor(p.faint), style.SingleLine(true), style.NoShrink(true))
 			}
 		})
 		// Where it came from, a link to its repository, and who's signed in.
-		from, url := pluginFrom(lib)
-		signedIn := ""
-		if enabled && !lib.needsSetup && lib.account != nil {
-			signedIn = Tf("Signed in as %s", lib.account.Name)
-		}
-		if from != "" || signedIn != "" {
-			ui.Row(c).MinWidth(0).Children(func() {
-				if url != "" {
-					ui.Link(c, from, url).FontSize(12).TextColor(p.muted).SingleLine().Shrink(0).Tooltip(T("Open on GitHub"))
+		from, repoURL := pluginFrom(lib)
+		signedIn := ui.NewMemo(func() string {
+			lib.accountRev.Get()
+			a.libsRev.Get()
+			if enabled.Get() && !lib.needsSetup && lib.account != nil {
+				return Tf("Signed in as %s", lib.account.Name)
+			}
+			return ""
+		})
+		ui.Show(func() bool { return from != "" || signedIn.Get() != "" }, func() {
+			ui.Row().Style(style.MinWidth(0)).Children(func() {
+				if repoURL != "" {
+					ui.Link(from, repoURL).Style(style.FontSize(12), style.TextColor(p.muted), style.SingleLine(true), style.NoShrink(true)).Tooltip(T("Open on GitHub"))
 				} else if from != "" {
-					ui.Text(c, from).FontSize(12).TextColor(p.muted).SingleLine().Shrink(0)
+					ui.Text(from).Style(style.FontSize(12), style.TextColor(p.muted), style.SingleLine(true), style.NoShrink(true))
 				}
-				if signedIn != "" {
-					if from != "" {
-						signedIn = " · " + signedIn
-					}
-					ui.Text(c, signedIn).FontSize(12).TextColor(p.muted).SingleLine().Shrink(1).MinWidth(0)
+				ui.Show(func() bool { return signedIn.Get() != "" }, func() {
+					ui.Text(func() string {
+						s := signedIn.Get()
+						if from != "" && s != "" {
+							return " · " + s
+						}
+						return s
+					}).Style(style.FontSize(12), style.TextColor(p.muted), style.SingleLine(true), style.Shrink(1), style.MinWidth(0))
+				})
+			})
+		})
+		ui.Show(func() bool {
+			a.libsRev.Get()
+			lib.accountRev.Get()
+			return enabled.Get() && lib.needsSetup
+		}, func() {
+			notice(p, func() string {
+				a.libsRev.Get()
+				lib.accountRev.Get()
+				return setupNotice(lib, lib.src.Info())
+			})
+		})
+		a.pluginUpdateError(lib, p)
+	}, func() {
+		a.pluginUpdateButton(lib)
+		authMode := ui.NewMemo(func() int {
+			lib.accountRev.Get()
+			if !enabled.Get() {
+				return 0
+			}
+			if lib.account == nil && lib.accountUnknown() {
+				return 0
+			}
+			if lib.account != nil && lib.can("signOut") {
+				return 1
+			}
+			if lib.account == nil && lib.can("signIn") {
+				return 2
+			}
+			return 0
+		})
+		ui.DynamicOn(authMode.Get, func(m int) {
+			switch m {
+			case 1:
+				ui.Button(T("Sign Out")).Key("sign-out").OnClick(func() {
+					a.signOut(lib)
+				})
+			case 2:
+				ui.PrimaryButton(T("Sign In")).Key("sign-in").OnClick(func() {
+					a.promptSignIn(lib)
+				})
+			}
+		})
+		a.pluginMenu(lib, p)
+		a.pluginSwitch(lib)
+	}, showBody.Get, func() {
+		if asks {
+			a.pluginPermissions(lib, g, p)
+		}
+		if len(info.Settings) > 0 {
+			ui.Box().Key("settings").Style(
+				style.Columns(func() style.TrackList { return style.Repeat(a.settingColumns(), style.Fr(1)) }),
+				style.GapX(24), style.GapY(14),
+			).Children(func() {
+				for _, st := range info.Settings {
+					a.sourceSetting(lib, st, p)
 				}
 			})
 		}
-		if enabled && lib.needsSetup {
-			notice(c, p, setupNotice(lib, info))
-		}
-		a.pluginUpdateError(c, lib, p)
-	}, func() {
-		a.pluginUpdateButton(c, lib)
-		switch {
-		case !enabled:
-		case lib.account == nil && lib.accountUnknown():
-			// A source not yet used hasn't said who's signed in: asked now, its
-			// card offers no sign-in to someone who already is.
-			a.loadAccount(lib)
-		case lib.account != nil && lib.can("signOut"):
-			if ui.Button(c.Key("sign-out"), T("Sign Out")).Clicked() {
-				a.signOut(lib)
-			}
-		case lib.account == nil && lib.can("signIn"):
-			if ui.PrimaryButton(c.Key("sign-in"), T("Sign In")).Clicked() {
-				a.promptSignIn(lib)
-			}
-		}
-		a.pluginMenu(c, lib, p)
-		a.pluginSwitch(c, lib)
-	}, body)
+	})
 }
 
 // localCard is the built-in source: how much music it found, and the folders it
 // looks in, each to take away.
-func (a *app) localCard(c *ui.Context, lib *library, p palette) {
-	folders := a.local.Folders()
-	enabled := a.pluginEnabled(lib)
-	status := T("Add the folders where your music lives")
-	if a.local.Scanning() {
-		status = T("Looking for music…")
-	} else if len(folders) > 0 {
-		status = Tf("%d songs found", a.local.TrackCount())
-	}
-	var body func()
-	if enabled && len(folders) > 0 {
-		body = func() {
-			ui.Column(c).Gap(2).Margin(-6, -8).Children(func() {
-				for _, dir := range folders {
-					row := ui.Row(c.Key(dir)).Height(36).PaddingX(8).Gap(10).Radius(8).AlignItems(ui.Center)
-					if row.Hovered() {
-						row.Background(p.hover)
-					}
-					row.Children(func() {
-						ui.Icon(c, iconFolder).Size(15, 15).TextColor(p.muted).Shrink(0)
-						ui.Text(c, dir).FontSize(12.5).SingleLine().Grow(1).Shrink(1).MinWidth(0)
-						if iconButton(c.Key("remove"), iconX, 13, p.muted, Tf("Remove %s", dir)).Tooltip(T("Remove")).Clicked() {
-							a.local.RemoveFolder(dir)
-						}
-					})
-				}
-			})
-		}
-	}
-	a.pluginFrame(c, p, lib, enabled, func() {
-		ui.Box(c).Size(pluginTileSize, pluginTileSize).Radius(10).Background(p.accent).Center().Shrink(0).Children(func() {
-			ui.Icon(c, iconNote).Size(20, 20).TextColor(p.onAccent)
+func (a *app) localCard(lib *library, p palette) {
+	enabled := ui.NewMemo(func() bool {
+		a.libsRev.Get()
+		return a.pluginEnabled(lib)
+	})
+	folders := ui.NewMemoFunc(func() []string {
+		a.localRev.Get()
+		return a.local.Folders()
+	}, slices.Equal)
+	showBody := ui.NewMemo(func() bool {
+		return enabled.Get() && len(folders.Get()) > 0
+	})
+
+	a.pluginFrame(p, lib, enabled.Get, func() {
+		ui.Box().Style(style.Width(pluginTileSize), style.Height(pluginTileSize), style.Radius(10), style.Background(p.accent), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true)).Children(func() {
+			ui.Icon(iconNote).Style(style.Width(20), style.Height(20), style.TextColor(p.onAccent))
 		})
 	}, func() {
-		ui.Text(c, T("Local Files")).FontSize(14.5).FontWeight(600).SingleLine()
-		ui.Text(c, T("Built-in")+" · "+status).FontSize(12).TextColor(p.muted).SingleLine()
+		ui.Text(T("Local Files")).Style(style.FontSize(14.5), style.FontWeight(600), style.SingleLine(true))
+		ui.Text(func() string {
+			a.localRev.Get()
+			f := folders.Get()
+			status := T("Add the folders where your music lives")
+			if a.local.Scanning() {
+				status = T("Looking for music…")
+			} else if len(f) > 0 {
+				status = Tf("%d songs found", a.local.TrackCount())
+			}
+			return T("Built-in") + " · " + status
+		}).Style(style.FontSize(12), style.TextColor(p.muted), style.SingleLine(true))
 	}, func() {
-		if enabled && len(folders) > 0 && ui.Button(c.Key("rescan"), T("Rescan")).Disabled(a.local.Scanning()).Clicked() {
-			a.local.Rescan()
-		}
-		if enabled && ui.Button(c.Key("add-folder"), T("Add Folder…")).Clicked() {
-			a.addMusicFolder()
-		}
-		a.pluginSwitch(c, lib)
-	}, body)
+		ui.Show(showBody.Get, func() {
+			ui.Button(T("Rescan")).Key("rescan").Disabled(func() bool {
+				a.localRev.Get()
+				return a.local.Scanning()
+			}).OnClick(func() {
+				a.local.Rescan()
+			})
+		})
+		ui.Show(enabled.Get, func() {
+			ui.Button(T("Add Folder…")).Key("add-folder").OnClick(func() {
+				a.addMusicFolder()
+			})
+		})
+		a.pluginSwitch(lib)
+	}, showBody.Get, func() {
+		ui.Column().Style(style.Gap(2), style.Margin(-6, -8)).Children(func() {
+			ui.For(folders, func(dir string) string { return dir }, func(dir string) {
+				ui.Row().Key(dir).Style(
+					style.Height(36), style.Padding(0, 8, 0, 8), style.Gap(10), style.Radius(8), style.Align(style.Center),
+					style.Hover(style.Background(p.hover)),
+				).Children(func() {
+					ui.Icon(iconFolder).Style(style.Width(15), style.Height(15), style.TextColor(p.muted), style.NoShrink(true))
+					ui.Text(dir).Style(style.FontSize(12.5), style.SingleLine(true), style.Grow(1), style.Shrink(1), style.MinWidth(0))
+					iconButton(iconX, 13, p.muted, Tf("Remove %s", dir)).Key("remove").Tooltip(T("Remove")).OnClick(func() {
+						a.local.RemoveFolder(dir)
+					})
+				})
+			})
+		})
+	})
 }
 
 // pluginFrame is a plugin's card: in its head, its tile, what's said of it, and
 // its controls at the end; and under a hairline, body, if there's one, lined up
 // with what's said. One that's off fades, but for its controls. One just
 // installed is ringed in the accent, and scrolled to as it first shows.
-func (a *app) pluginFrame(c *ui.Context, p palette, lib *library, enabled bool, tile, about, controls, body func()) {
-	fade := float32(1)
-	if !enabled {
-		fade = 0.5
-	}
+func (a *app) pluginFrame(p palette, lib *library, enabledFn func() bool, tile, about, controls func(), showBody func() bool, body func()) {
 	in := &a.installer
-	card := ui.Column(c).Radius(14).Background(p.bg)
-	marked := card.AnimateTo("marked", boolTo(in.marked == lib.id), ui.Animation{Duration: 240 * time.Millisecond})
-	card.Border(1, p.hairline.Mix(p.accent, marked)).
-		Shadow(0, 1, 2, 0, ui.RGBA(0, 0, 0, 0.03)).
-		Shadow(0, 0, 0, 3*marked, p.accent.Alpha(0.18*marked))
-	if in.marked == lib.id && in.reveal {
-		in.reveal = false
-		card.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollCenter, Animation: &ui.Smooth})
-	}
-	card.Children(func() {
-		ui.Row(c).Padding(14, 16).Gap(12).AlignItems(ui.Center).MinHeight(pluginTileSize + 28).Children(func() {
-			ui.Box(c).Shrink(0).Opacity(fade).Children(tile)
-			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(3).Opacity(fade).Children(about)
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(controls)
-		})
-		if body == nil {
-			return
+	in.init()
+	marked := ui.AnimateTo(func() float32 {
+		in.rev.Get()
+		return boolTo(in.marked == lib.id)
+	}, ui.Animation{Duration: 240 * time.Millisecond})
+
+	fadeFn := func() float32 {
+		if !enabledFn() {
+			return 0.5
 		}
-		ui.Box(c).Height(1).Background(p.hairline)
-		ui.Column(c).Padding(14, 16, 16, 16+pluginTileSize+12).Gap(14).Children(body)
+		return 1
+	}
+
+	card := ui.Column().Key(lib.id).Style(
+		style.Radius(14),
+		style.Background(p.bg),
+		style.BorderWidth(1),
+		style.BorderColor(func() style.Color {
+			m := marked.Get()
+			if m <= 0.001 {
+				return p.hairline
+			}
+			return p.hairline.Mix(p.accent, m)
+		}),
+		style.Dynamic(func() style.Attr {
+			m := marked.Get()
+			if m <= 0.001 {
+				return style.Shadow(style.BoxShadow{Y: 1, Blur: 2, Color: style.RGBA(0, 0, 0, 0.03)})
+			}
+			return style.Shadow(
+				style.BoxShadow{Y: 1, Blur: 2, Color: style.RGBA(0, 0, 0, 0.03)},
+				style.BoxShadow{Spread: 3 * m, Color: p.accent.Alpha(0.18 * m)},
+			)
+		}),
+	)
+
+	ui.Watch(func() bool {
+		in.rev.Get()
+		return in.marked == lib.id && in.reveal
+	}, func(reveal, _ bool) {
+		if reveal {
+			in.reveal = false
+			card.ScrollIntoView(ui.ScrollIntoViewOptions{Align: style.Center, Animation: &ui.Smooth})
+		}
+	})
+
+	card.Children(func() {
+		ui.Row().Style(style.Padding(14, 16), style.Gap(12), style.Align(style.Center), style.MinHeight(pluginTileSize+28)).Children(func() {
+			ui.Box().Style(style.NoShrink(true), ui.LiveOpacity(fadeFn)).Children(tile)
+			ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(3), ui.LiveOpacity(fadeFn)).Children(about)
+			ui.Row().Style(style.Gap(8), style.Align(style.Center), style.NoShrink(true)).Children(controls)
+		})
+		ui.Show(showBody, func() {
+			ui.Box().Style(style.Height(1), style.Background(p.hairline))
+			ui.Column().Style(style.Padding(14, 16, 16, 16+pluginTileSize+12), style.Gap(14)).Children(body)
+		})
 	})
 }
 
 // pluginPermissions says what a plugin can reach, and asks before it may start
 // programs, which can do anything the listener can. It may not until they say.
-func (a *app) pluginPermissions(c *ui.Context, lib *library, g guarded, p palette) {
+func (a *app) pluginPermissions(lib *library, g guarded, p palette) {
 	perms := g.Permissions()
-	ui.Column(c).Gap(10).Children(func() {
+	ui.Column().Key("perms").Style(style.Gap(10)).Children(func() {
 		if len(perms.Network) > 0 {
 			reach := Tf("Can reach %s", strings.Join(perms.Network, ", "))
 			if slices.Contains(perms.Network, "*") {
 				reach = T("Can reach any website")
 			}
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Icon(c, iconGlobe).Size(14, 14).TextColor(p.muted).Shrink(0)
-				ui.Text(c, reach).FontSize(12.5).TextColor(p.muted).LineHeight(1.4).Shrink(1).MinWidth(0)
+			ui.Row().Style(style.Gap(8), style.Align(style.Center)).Children(func() {
+				ui.Icon(iconGlobe).Style(style.Width(14), style.Height(14), style.TextColor(p.muted), style.NoShrink(true))
+				ui.Text(reach).Style(style.FontSize(12.5), style.TextColor(p.muted), style.LineHeight(1.4), style.Shrink(1), style.MinWidth(0))
 			})
 		}
 		if len(perms.Process) == 0 {
@@ -447,27 +665,46 @@ func (a *app) pluginPermissions(c *ui.Context, lib *library, g guarded, p palett
 		}
 		// Allowed, it's a line as the network's is; not yet, it asks, in the
 		// accent's tint, for it may be what the plugin needs to work.
-		granted := g.Granted()
-		box := ui.Row(c).Gap(10).AlignItems(ui.Center)
-		color := p.muted
-		if !granted {
-			box.Padding(10, 12).Radius(10).Background(p.accent.Alpha(0.08)).Border(1, p.accent.Alpha(0.18)).Margin(2, 0, 0, 0)
-			color = p.text
+		granted := ui.NewMemo(func() bool {
+			a.libsRev.Get()
+			return g.Granted()
+		})
+		colorFn := func() style.Color {
+			if granted.Get() {
+				return p.muted
+			}
+			return p.text
 		}
+		box := ui.Row().Style(
+			style.Gap(10), style.Align(style.Center),
+			style.Dynamic(func() style.Attr {
+				if !granted.Get() {
+					return style.Of(
+						style.Padding(10, 12), style.Radius(10),
+						style.Background(p.accent.Alpha(0.08)),
+						style.BorderWidth(1), style.BorderColor(p.accent.Alpha(0.18)),
+						style.Margin(2, 0, 0, 0),
+					)
+				}
+				return style.Of()
+			}),
+		)
 		box.Children(func() {
-			ui.Icon(c, iconTerminal).Size(14, 14).TextColor(color).Shrink(0)
-			text := programsWarning(perms.Process)
-			if granted {
-				text = T("Allowed to start programs")
-			}
-			ui.Text(c, text).FontSize(12.5).TextColor(color).LineHeight(1.4).Grow(1).Shrink(1).MinWidth(0)
-			label := T("Allow Programs")
-			if granted {
-				label = T("Stop Allowing")
-			}
-			if ui.Button(c.Key("grant"), label).Clicked() {
-				a.grantPrograms(lib, g, !granted)
-			}
+			ui.Icon(iconTerminal).Style(style.Width(14), style.Height(14), style.TextColor(colorFn), style.NoShrink(true))
+			ui.Text(func() string {
+				if granted.Get() {
+					return T("Allowed to start programs")
+				}
+				return programsWarning(perms.Process)
+			}).Style(style.FontSize(12.5), style.TextColor(colorFn), style.LineHeight(1.4), style.Grow(1), style.Shrink(1), style.MinWidth(0))
+			ui.Button(func() string {
+				if granted.Get() {
+					return T("Stop Allowing")
+				}
+				return T("Allow Programs")
+			}).Key("grant").OnClick(func() {
+				a.grantPrograms(lib, g, !granted.Peek())
+			})
 		})
 	})
 }
@@ -481,8 +718,8 @@ func boolTo(on bool) float32 {
 }
 
 // settingColumns is how many of a plugin's settings fit side by side in its card.
-func (a *app) settingColumns(c *ui.Context) int {
-	w, _ := c.Size()
+func (a *app) settingColumns() int {
+	w := ui.Current().Size().Get().Width
 	inner := w - sidebarWidth - 2*pagePad - (16 + pluginTileSize + 12) - 16
 	if inner >= 2*320+24 {
 		return 2
@@ -515,24 +752,42 @@ func pluginIcon(lib *library) string {
 
 // pluginTile is the square at the start of a plugin's card: its icon, fading in
 // over its monogram, which stays where there's none, or it doesn't load.
-func (a *app) pluginTile(c *ui.Context, lib *library) {
-	var bmp *ui.Bitmap
-	if icon := pluginIcon(lib); icon != "" {
-		bmp = bitmap(a.art.get(sized(icon, pluginTileSize*3), false))
+func (a *app) pluginTile(lib *library) {
+	icon := pluginIcon(lib)
+	key := sized(icon, pluginTileSize*3)
+	if icon == "" {
+		monogram(lib.name(), lib.id)
+		return
 	}
-	box := ui.Box(c).Size(pluginTileSize, pluginTileSize).Radius(10).Shrink(0)
-	in := artIn(box, bmp)
-	box.Children(func() {
-		if in < 1 {
-			monogram(c, lib.name(), lib.id)
+	if bmp := bitmap(a.art.get(key, false)); bmp != nil {
+		ui.Box().Style(style.Width(pluginTileSize), style.Height(pluginTileSize), style.Radius(10), style.NoShrink(true)).Children(func() {
+			artImage(bmp, 10)
+		})
+		return
+	}
+	bmpMemo := ui.NewMemo(func() *ui.Bitmap { return bitmap(a.art.watch(key, false)) })
+	op := ui.NewAnimated(0, artFade)
+	ui.Watch(bmpMemo.Get, func(bmp, _ *ui.Bitmap) {
+		if bmp != nil {
+			op.Set(1)
 		}
-		artImage(c, bmp, 10, in)
+	})
+	ui.Box().Style(style.Width(pluginTileSize), style.Height(pluginTileSize), style.Radius(10), style.NoShrink(true)).Children(func() {
+		ui.Show(func() bool { return op.Get() < 1 }, func() {
+			monogram(lib.name(), lib.id)
+		})
+		ui.Show(func() bool { return bmpMemo.Get() != nil }, func() {
+			ui.Image(func() ui.ImageSource { return bmpMemo.Get() }).Fit(ui.Cover).Style(
+				style.Position(style.Absolute), style.Top(0), style.Left(0), style.Right(0), style.Bottom(0),
+				style.Radius(10), ui.LiveOpacity(op),
+			)
+		})
 	})
 }
 
 // monogram is a plugin's tile: the first letter of its name, on a color of its
 // own, which its ID chooses, to stay the same as it's renamed.
-func monogram(c *ui.Context, name, id string) {
+func monogram(name, id string) {
 	letter := "?"
 	for _, r := range strings.TrimSpace(name) {
 		letter = strings.ToUpper(string(r))
@@ -541,59 +796,70 @@ func monogram(c *ui.Context, name, id string) {
 	h := fnv.New32a()
 	h.Write([]byte(id))
 	hue := float32(h.Sum32() % 360)
-	top, bottom := ui.Oklch(0.7, 0.14, hue), ui.Oklch(0.56, 0.16, hue+20)
-	ui.Box(c).Size(pluginTileSize, pluginTileSize).Radius(10).Shrink(0).Center().
-		Gradient(top, bottom, 180).
-		Children(func() {
-			ui.Text(c, letter).FontSize(18).FontWeight(700).TextColor(ui.RGB(255, 255, 255))
-		})
+	top, bottom := style.Oklch(0.7, 0.14, hue), style.Oklch(0.56, 0.16, hue+20)
+	ui.Box().Style(
+		style.Width(pluginTileSize), style.Height(pluginTileSize), style.Radius(10), style.NoShrink(true),
+		style.Align(style.Center), style.Justify(style.Center),
+		ui.GradientFill(ui.LinearGradient{From: top, To: bottom, Angle: 180}),
+	).Children(func() {
+		ui.Text(letter).Style(style.FontSize(18), style.FontWeight(700), style.TextColor(style.RGB(255, 255, 255)))
+	})
 }
 
 // notice says what a plugin wants before it works, in the accent's color, by a
 // dot of it.
-func notice(c *ui.Context, p palette, text string) {
-	ui.Row(c).Gap(6).AlignItems(ui.Start).Margin(2, 0, 0, 0).Children(func() {
-		ui.Box(c).Size(6, 6).Radius(3).Background(p.accent).Margin(5, 0, 0, 0).Shrink(0)
-		ui.Text(c, text).FontSize(12).TextColor(p.accent).LineHeight(1.4).Shrink(1).MinWidth(0)
+func notice(p palette, text func() string) {
+	ui.Row().Style(style.Gap(6), style.Align(style.Start), style.Margin(2, 0, 0, 0)).Children(func() {
+		ui.Box().Style(style.Width(6), style.Height(6), style.Radius(3), style.Background(p.accent), style.Margin(5, 0, 0, 0), style.NoShrink(true))
+		ui.Text(text).Style(style.FontSize(12), style.TextColor(p.accent), style.LineHeight(1.4), style.Shrink(1), style.MinWidth(0))
 	})
 }
 
 // listingCard is a plugin on GitHub: who made it and what it does, a link to its
 // repository, and Install, or that it is.
-func (a *app) listingCard(c *ui.Context, l *plugin.Listing, installed bool) {
+func (a *app) listingCard(l *plugin.Listing, installedFn func() bool) {
 	p := a.pal
-	ui.Column(c).Padding(16).Gap(10).Radius(14).Background(p.hover).Border(0.5, p.hairline).Children(func() {
-		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-			a.avatar(c, l.Avatar, 36, p.press)
-			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(2).Children(func() {
-				ui.Link(c, l.Name, l.URL).FontSize(14).FontWeight(600).TextColor(p.text).SingleLine().Tooltip(T("Open on GitHub"))
-				ui.Text(c, l.Owner).FontSize(12).TextColor(p.muted).SingleLine()
+	in := &a.installer
+	in.init()
+	repo := l.Repo
+	name := l.Name
+	ui.Column().Key(repo).Style(style.Padding(16), style.Gap(10), style.Radius(14), style.Background(p.hover), style.BorderWidth(0.5), style.BorderColor(p.hairline)).Children(func() {
+		ui.Row().Style(style.Gap(10), style.Align(style.Center)).Children(func() {
+			a.avatar(l.Avatar, 36, p.press)
+			ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+				ui.Link(l.Name, l.URL).Style(style.FontSize(14), style.FontWeight(600), style.TextColor(p.text), style.SingleLine(true)).Tooltip(T("Open on GitHub"))
+				ui.Text(l.Owner).Style(style.FontSize(12), style.TextColor(p.muted), style.SingleLine(true))
 			})
 		})
 		desc := l.Description
 		if desc == "" {
 			desc = l.Repo
 		}
-		ui.Text(c, desc).FontSize(12.5).TextColor(p.muted).LineHeight(1.4).Lines(2, 2).Grow(1)
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Icon(c, iconStar).Size(13, 13).TextColor(p.faint)
-			ui.Text(c, count(l.Stars)).FontSize(12).TextColor(p.muted).Grow(1)
-			if installed {
-				ui.Row(c).Gap(4).AlignItems(ui.Center).Height(28).Children(func() {
-					ui.Icon(c, iconCheck).Size(13, 13).TextColor(p.muted)
-					ui.Text(c, T("Installed")).FontSize(12.5).FontWeight(500).TextColor(p.muted)
+		ui.Text(desc).Style(style.FontSize(12.5), style.TextColor(p.muted), style.LineHeight(1.4), style.Grow(1), style.MaxLines(2), style.MinHeight(35))
+		ui.Row().Style(style.Gap(8), style.Align(style.Center)).Children(func() {
+			ui.Icon(iconStar).Style(style.Width(13), style.Height(13), style.TextColor(p.faint))
+			ui.Text(count(l.Stars)).Style(style.FontSize(12), style.TextColor(p.muted), style.Grow(1))
+			ui.Show(installedFn, func() {
+				ui.Row().Style(style.Gap(4), style.Align(style.Center), style.Height(28)).Children(func() {
+					ui.Icon(iconCheck).Style(style.Width(13), style.Height(13), style.TextColor(p.muted))
+					ui.Text(T("Installed")).Style(style.FontSize(12.5), style.FontWeight(500), style.TextColor(p.muted))
 				})
-				return
-			}
-			busy := a.installer.busy && strings.EqualFold(a.installer.repo, l.Repo)
-			label := T("Install")
-			if busy {
-				label = T("Downloading…")
-			}
-			b := ui.Button(c.Key("install"), label).Label(Tf("Install %s", l.Name)).Disabled(busy)
-			if b.Clicked() && !busy {
-				a.installRepo(l.Repo)
-			}
+			}, func() {
+				busy := ui.NewMemo(func() bool {
+					in.rev.Get()
+					return in.busy && strings.EqualFold(in.repo.Get(), repo)
+				})
+				ui.Button(func() string {
+					if busy.Get() {
+						return T("Downloading…")
+					}
+					return T("Install")
+				}).Key("install").Label(Tf("Install %s", name)).Disabled(busy.Get).OnClick(func() {
+					if !busy.Peek() {
+						a.installRepo(repo)
+					}
+				})
+			})
 		})
 	})
 }
